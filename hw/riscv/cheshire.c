@@ -26,11 +26,14 @@
  * fault.
  *
  * Optional MAGIA CSR page ("-M cheshire,csr-memdev=<memory backend id>"):
- * the backend holds the host page 0xCCFF_0000 shared with GVSoC magia_v4
- * (fetch enable word at +0x400, entry point at +0x408). If the RAM covers
- * that page, only the words (0xCCFF_0400, 16 bytes) are mapped from the
- * backend, over the RAM; if the RAM ends below the page, the whole page is
- * mapped. The choice is logged at start.
+ * the backend holds the host page 0xFFFF_F000 (the last 4 KiB of the 32-bit
+ * space) shared with GVSoC magia_v4: fetch enable word at 0xFFFF_F000, entry
+ * point at 0xFFFF_F008. The whole page is mapped; the RAM must end at or
+ * below 0xFFFF_F000 (no overlap).
+ *
+ * "-M cheshire,load-fdt=off": the device tree is not copied to the end of
+ * the RAM and a1 is 0 at the firmware entry. Default on (needed by OpenSBI);
+ * off when the RAM is shared with MAGIA and the firmware has its own DTB.
  *
  * Optional HTIF ("-M cheshire,htif=on"): tohost/fromhost are taken from the
  * ELF symbols of -bios/-kernel, as on "spike". It is not part of the DTS and
@@ -305,40 +308,28 @@ static void cheshire_map_csr(CheshireState *s, MachineState *machine,
     backend_mr = host_memory_backend_get_memory(backend);
     if (memory_region_size(backend_mr) < CHESHIRE_CSR_PAGE_SIZE) {
         error_report("csr-memdev: memory backend '%s' smaller than a page "
-                     "(0x%" PRIx64 " < 0x%x)", s->csr_memdev,
+                     "(0x%" PRIx64 " < 0x%" PRIx64 ")", s->csr_memdev,
                      (uint64_t)memory_region_size(backend_mr),
-                     CHESHIRE_CSR_PAGE_SIZE);
+                     (uint64_t)CHESHIRE_CSR_PAGE_SIZE);
+        exit(1);
+    }
+
+    if (ram_end > CHESHIRE_CSR_PAGE_ADDR) {
+        error_report("csr-memdev: the RAM ends at 0x%" HWADDR_PRIx
+                     ": it must end at or below the CSR page 0x%" HWADDR_PRIx,
+                     ram_end, (hwaddr)CHESHIRE_CSR_PAGE_ADDR);
         exit(1);
     }
     host_memory_backend_set_mapped(backend, true);
 
-    if (ram_end <= CHESHIRE_CSR_PAGE_ADDR) {
-        /* The RAM ends below the page: map it whole, nothing to cover */
-        memory_region_init_alias(&s->csr, OBJECT(machine), "cheshire.csr",
-                                 backend_mr, 0, CHESHIRE_CSR_PAGE_SIZE);
-        memory_region_add_subregion(system_memory, CHESHIRE_CSR_PAGE_ADDR,
-                                    &s->csr);
-        info_report("cheshire: csr-memdev '%s' mapped as the whole page "
-                    "0x%x-0x%x", s->csr_memdev, CHESHIRE_CSR_PAGE_ADDR,
-                    CHESHIRE_CSR_PAGE_ADDR + CHESHIRE_CSR_PAGE_SIZE - 1);
-    } else if (ram_end >= CHESHIRE_CSR_PAGE_ADDR + CHESHIRE_CSR_PAGE_SIZE) {
-        /* The RAM covers the page: map only the words, over the RAM */
-        memory_region_init_alias(&s->csr, OBJECT(machine), "cheshire.csr",
-                                 backend_mr, CHESHIRE_CSR_WORDS_OFFSET,
-                                 CHESHIRE_CSR_WORDS_SIZE);
-        memory_region_add_subregion_overlap(system_memory,
-            CHESHIRE_CSR_PAGE_ADDR + CHESHIRE_CSR_WORDS_OFFSET, &s->csr, 1);
-        info_report("cheshire: csr-memdev '%s' mapped as the words "
-                    "0x%x-0x%x over the RAM", s->csr_memdev,
-                    CHESHIRE_CSR_PAGE_ADDR + CHESHIRE_CSR_WORDS_OFFSET,
-                    CHESHIRE_CSR_PAGE_ADDR + CHESHIRE_CSR_WORDS_OFFSET +
-                    CHESHIRE_CSR_WORDS_SIZE - 1);
-    } else {
-        error_report("csr-memdev: the RAM ends inside the CSR page "
-                     "(0x%" HWADDR_PRIx "): it must end at or below 0x%x, or "
-                     "cover the page", ram_end, CHESHIRE_CSR_PAGE_ADDR);
-        exit(1);
-    }
+    memory_region_init_alias(&s->csr, OBJECT(machine), "cheshire.csr",
+                             backend_mr, 0, CHESHIRE_CSR_PAGE_SIZE);
+    memory_region_add_subregion(system_memory, CHESHIRE_CSR_PAGE_ADDR,
+                                &s->csr);
+    info_report("cheshire: csr-memdev '%s' mapped as the whole page "
+                "0x%" HWADDR_PRIx "-0x%" HWADDR_PRIx, s->csr_memdev,
+                (hwaddr)CHESHIRE_CSR_PAGE_ADDR,
+                (hwaddr)(CHESHIRE_CSR_PAGE_ADDR + CHESHIRE_CSR_PAGE_SIZE - 1));
 }
 
 static void cheshire_board_init(MachineState *machine)
@@ -478,10 +469,16 @@ static void cheshire_board_init(MachineState *machine)
         kernel_entry = 0;
     }
 
-    fdt_load_addr = riscv_compute_fdt_addr(memmap[CHESHIRE_DRAM].base,
-                                           machine->ram_size, machine,
-                                           &boot_info);
-    riscv_load_fdt(fdt_load_addr, machine->fdt);
+    if (s->load_fdt) {
+        fdt_load_addr = riscv_compute_fdt_addr(memmap[CHESHIRE_DRAM].base,
+                                               machine->ram_size, machine,
+                                               &boot_info);
+        riscv_load_fdt(fdt_load_addr, machine->fdt);
+    } else {
+        /* load-fdt=off: nothing written to the RAM, a1 = 0 */
+        fdt_pack(machine->fdt);
+        fdt_load_addr = 0;
+    }
 
     riscv_setup_rom_reset_vec(machine, &s->soc, firmware_load_addr,
                               memmap[CHESHIRE_MROM].base,
@@ -502,6 +499,16 @@ static bool cheshire_get_htif(Object *obj, Error **errp)
 static void cheshire_set_htif(Object *obj, bool value, Error **errp)
 {
     CHESHIRE_MACHINE(obj)->htif = value;
+}
+
+static bool cheshire_get_load_fdt(Object *obj, Error **errp)
+{
+    return CHESHIRE_MACHINE(obj)->load_fdt;
+}
+
+static void cheshire_set_load_fdt(Object *obj, bool value, Error **errp)
+{
+    CHESHIRE_MACHINE(obj)->load_fdt = value;
 }
 
 static char *cheshire_get_csr_memdev(Object *obj, Error **errp)
@@ -538,14 +545,27 @@ static void cheshire_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "csr-memdev", cheshire_get_csr_memdev,
                                   cheshire_set_csr_memdev);
     object_class_property_set_description(oc, "csr-memdev",
-        "Memory backend holding the MAGIA CSR page 0xCCFF0000 (fetch enable "
-        "at +0x400, entry at +0x408), shared with GVSoC. Not in the DTS.");
+        "Memory backend holding the MAGIA CSR page 0xFFFFF000 (fetch enable "
+        "at 0xFFFFF000, entry at 0xFFFFF008), shared with GVSoC. The RAM must "
+        "end at or below 0xFFFFF000. Not in the DTS.");
+
+    object_class_property_add_bool(oc, "load-fdt", cheshire_get_load_fdt,
+                                   cheshire_set_load_fdt);
+    object_class_property_set_description(oc, "load-fdt",
+        "Copy the device tree to the end of the RAM and pass its address in "
+        "a1 (default on). Off: no copy, a1 = 0.");
+}
+
+static void cheshire_machine_instance_init(Object *obj)
+{
+    CHESHIRE_MACHINE(obj)->load_fdt = true;
 }
 
 static const TypeInfo cheshire_machine_typeinfo = {
     .name          = TYPE_CHESHIRE_MACHINE,
     .parent        = TYPE_MACHINE,
     .class_init    = cheshire_machine_class_init,
+    .instance_init = cheshire_machine_instance_init,
     .instance_size = sizeof(CheshireState),
 };
 
